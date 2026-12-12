@@ -1,0 +1,81 @@
+// Client for the patched llama-server KV diff-layer endpoints.
+//
+// Endpoints used:
+//   GET  /slots                        -> slot list (id, n_prompt_tokens, is_processing)
+//   POST /chat/completions/input_tokens -> rendered-chat token count for alignment
+//   POST /tokenize                    -> raw token count for a text snippet
+//   POST /kv/edit                     -> the KV diff-layer edit directive
+
+export interface KvSlot {
+	id: number
+	n_prompt_tokens: number
+	is_processing: boolean
+}
+
+export interface KvEditRequest {
+	id_slot: number
+	p0: number
+	p1: number
+	summary: string
+}
+
+export interface KvEditResult {
+	id_slot: number
+	n_summary_tokens: number
+	n_tokens_repaired: number
+	reprefilled: boolean
+	t_ms: number
+}
+
+function url(baseUrl: string, path: string): string {
+	return `${baseUrl.replace(/\/+$/, "")}${path}`
+}
+
+async function postJson<T>(baseUrl: string, path: string, body: unknown): Promise<T> {
+	const res = await fetch(url(baseUrl, path), {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify(body),
+	})
+	if (!res.ok) {
+		const text = await res.text().catch(() => "")
+		throw new Error(`llama-server ${path} failed: HTTP ${res.status} ${text.slice(0, 300)}`)
+	}
+	return (await res.json()) as T
+}
+
+export async function getSlots(baseUrl: string): Promise<KvSlot[]> {
+	const res = await fetch(url(baseUrl, "/slots"))
+	if (!res.ok) throw new Error(`llama-server /slots failed: HTTP ${res.status}`)
+	const raw = (await res.json()) as Array<Record<string, unknown>>
+	return raw.map((s) => ({
+		id: s.id as number,
+		n_prompt_tokens: (s.n_prompt_tokens as number) ?? 0,
+		is_processing: (s.is_processing as boolean) ?? false,
+	}))
+}
+
+/**
+ * Token count of the chat rendered by the server's own template for the given
+ * messages (OpenAI-style body: [{role, content}, ...], system included as a message).
+ * This is the alignment primitive: the count equals the position in the slot's
+ * prompt.tokens where this prefix ends, as long as the slot's cached prompt was
+ * rendered through the same template.
+ */
+export async function countChatTokens(baseUrl: string, messages: Array<{ role: string; content: string }>): Promise<number> {
+	const out = await postJson<{ input_tokens: number }>(baseUrl, "/chat/completions/input_tokens", {
+		messages,
+		stream: false,
+	})
+	return out.input_tokens
+}
+
+/** Raw token count of a text snippet via /tokenize (no chat template). */
+export async function countTokens(baseUrl: string, content: string): Promise<number> {
+	const out = await postJson<{ tokens: unknown[] }>(baseUrl, "/tokenize", { content })
+	return out.tokens.length
+}
+
+export async function kvEdit(baseUrl: string, req: KvEditRequest): Promise<KvEditResult> {
+	return postJson<KvEditResult>(baseUrl, "/kv/edit", req)
+}
