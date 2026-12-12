@@ -6,8 +6,8 @@ server in place, instead of re-prefilling the whole conversation after
 compaction.
 
 Patched server: **[ilauer/llama.cpp](https://github.com/ilauer/llama.cpp)**,
-branch `kv-diff-compaction` (commits M1 `520a25a2a`, M2 `4e659a87b`, fix
-`dc4be246c`).
+branch `kv-diff-compaction` (commits M1 `520a25a2a`, M2 `4e659a87b`, fixes
+`dc4be246c`, `2ffb5a759`, `80f9ce38f`).
 
 ## How it works
 
@@ -76,7 +76,7 @@ compaction. It never fails a session.
   |---|---|---|
   | Plain transformers (Llama, Qwen2/2.5, Mistral, Gemma 1-3, ...) | ✅ | standard per-position KV |
   | M-RoPE / multimodal (Qwen2-VL, ...) | ✅ | position checks gated by `skip_pos_continuity` |
-  | Gemma 4 | ✅ (expected, untested) | attention-only "hybrid attention" (SWA + global); KV-shared layers read the writing layers' KV, so edits stay consistent; verify empirically |
+  | Gemma 4 | ✅ verified 2026-12-12 | attention-only "hybrid attention" (SWA + global); KV-shared layers read the writing layers' KV, so edits stay consistent. Validated on `gemma-4-26B-A4B-it-UD-IQ4_XS`: single mid-span edit + append-only resend answers from edited KV with `prompt_n` ≈ question tail only; plugin-shape test (whole-message span incl. chat markers, plain-text summary) passes; drift-budget re-prefill and repair-window suites pass. Caveat: tokens prefilled *before* an edit keep stale context beyond the repair window (see limitations). Requires `2ffb5a759` (SWA reuse-gate fix) for post-edit cache reuse |
   | Mamba, RWKV | ❌ | fully recurrent |
   | Jamba, Falcon-H1, Qwen3-Next, Qwen3.5, Qwen4-Exp, Kimi Linear/K3, Nemotron-H, LFM2/3, Inkling 2, ... | ❌ | attention + SSM/recurrent hybrid; rolling state absorbs removed spans |
 - **Idle-slot caching must be off** on the server (`--no-cache-idle-slots`).
@@ -85,6 +85,34 @@ compaction. It never fails a session.
   repair window (re-running the KV of tokens just after the edit) and a drift
   budget (after `--kv-drift-max-edits` edits or `--kv-drift-max-tokens`
   generated tokens, the slot is force-re-prefilled).
+- **Tokens prefilled before an edit keep stale contextualization.** The KV of
+  tokens cached *before* an edit was computed against the pre-edit prefix; the
+  repair window only refreshes the `--kv-repair-window` tokens immediately
+  after the span, so a question sitting deep in the old prompt can still be
+  answered from stale context even though the wire view is compacted (verified
+  on Gemma 4: a fresh prefill of the identical view answers correctly, the
+  edited slot does not, beyond the repair window). The production shape avoids
+  this: post-compaction questions are *new* tokens evaluated fresh against the
+  edited KV, and the plugin performs one edit per compaction with drift-budget
+  re-prefill as the backstop. Do not reuse pre-edit prompt cells for semantic
+  probes.
+- **Edits must leave a recent tail.** A span may not reach the very end of the
+  prompt (`p1 < end`); the server rejects tail-inclusive edits with a 400.
+  Freeing the last cached position would break the position-continuity check
+  of every following append-only resend (the mandatory "evaluate ≥ 1 token"
+  position would land inside the freed gap), which aborts the decode loop.
+  Compaction should keep a short uncompacted tail anyway.
+- **Spans must preserve chat structure.** The summary replaces the span's text
+  in the model's view of the conversation. A span that swallows structural
+  markers (e.g. a turn's opening `<start_of_turn>user\n`) yields a malformed
+  view on which the model degenerates — verified on Gemma 4, where a fresh
+  full prefill of the same malformed view fails identically, so it is a view
+  artifact, not a KV bug. This plugin cuts spans at message boundaries, so
+  markers stay intact and summaries are plain text. Related: several surgical
+  edits stacked in one slot before any generation are bounded by the drift
+  budget, but the force-re-prefill view (plain-text summaries spliced into
+  the transcript) can degrade answer quality; the plugin performs one edit
+  per compaction, which is the verified-good path.
 - **Text-only transcripts.** Messages without text parts are skipped when
   aligning the transcript to slot tokens.
 - **Draft models and multimodal slots** are rejected by the server.
