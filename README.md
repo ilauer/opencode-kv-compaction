@@ -59,15 +59,26 @@ compaction. It never fails a session.
 
 ## Limitations
 
-- **Attention-only models only.** Recurrent and hybrid models (Mamba, RWKV,
-  Jamba, Qwen3-Next/Qwen4-style hybrids, ...) compress the entire prefix into
-  a rolling state. A removed span cannot be subtracted from that state, and
-  the recurrent-state rollback mechanism (`n_rs_seq` snapshots) is unavailable
-  without speculative decoding and, even then, only covers a handful of
-  tokens. In-place edits are therefore unsound, and the patched server rejects
-  them with `501 not supported on recurrent/hybrid models`. The plugin falls
-  back to normal compaction on those models — correct, but with no speed win.
-  There is no hybrid-safe compaction shape that avoids a full re-prefill.
+- **Attention-only models only.** Recurrent and hybrid models compress the
+  entire prefix into a rolling state. A removed span cannot be subtracted
+  from that state, and the recurrent-state rollback mechanism (`n_rs_seq`
+  snapshots) is unavailable without speculative decoding and, even then,
+  only covers a handful of tokens. In-place edits are therefore unsound, and
+  the patched server rejects them with `501 not supported on recurrent/hybrid
+  models`. The plugin falls back to normal compaction on those models —
+  correct, but with no speed win. There is no hybrid-safe compaction shape
+  that avoids a full re-prefill.
+
+  Per-architecture guidance (llama.cpp's `llm_arch_is_hybrid` decides what
+  the server rejects):
+
+  | Model family | KV edits | Why |
+  |---|---|---|
+  | Plain transformers (Llama, Qwen2/2.5, Mistral, Gemma 1-3, ...) | ✅ | standard per-position KV |
+  | M-RoPE / multimodal (Qwen2-VL, ...) | ✅ | position checks gated by `skip_pos_continuity` |
+  | Gemma 4 | ✅ (expected, untested) | attention-only "hybrid attention" (SWA + global); KV-shared layers read the writing layers' KV, so edits stay consistent; verify empirically |
+  | Mamba, RWKV | ❌ | fully recurrent |
+  | Jamba, Falcon-H1, Qwen3-Next, Qwen3.5, Qwen4-Exp, Kimi Linear/K3, Nemotron-H, LFM2/3, Inkling 2, ... | ❌ | attention + SSM/recurrent hybrid; rolling state absorbs removed spans |
 - **Idle-slot caching must be off** on the server (`--no-cache-idle-slots`).
 - **Edits are approximate.** Replacing a span's KV with a summary's KV drifts
   from what a true re-prefill would produce. The server bounds this with a
