@@ -113,13 +113,15 @@ positions.
   `prompt_n` = the new turn only) with the fact recalled. The plugin enforces a
   second, coarser bound via `maxContextRatio`, handing back to standard
   compaction with headroom.
-- **Single-slot serving for verified configurations.** With `-np > 1` the
-  drift repair failed on Gemma 4 in every KV layout tried (unified and
-  non-unified, 16k–65k ctx), while the same server passed the
-  edit→resend→edit→ask shape at `-np 1`; the failure tracks slot count/KV
-  layout, not the repair logic. `-np 4` is verified on a plain transformer
-  (Qwen2.5-0.5B, unified KV). Until the multi-slot path is fixed, run
-  `--parallel 1` for models with SWA/hybrid KV layouts.
+- **SWA models with unified KV need single-slot serving.** The patched server
+  now rejects `/kv/edit` with 501 when the model has SWA, `--kv-unified` is on
+  and `--parallel > 1`: in that layout the repair-window/drift re-prefill
+  corrupts the sliding-window state (reproduced on Gemma 3 4B and Gemma 4;
+  the plugin fails soft to standard compaction). Verified working with the
+  same SWA model: `-np 1` (any KV mode), `-np 4` **without** `--kv-unified`
+  (Gemma 3 4B, 32k/slot), and `-np 4` unified on non-SWA models
+  (Qwen2.5-0.5B). For SWA models, run either `--parallel 1` or drop
+  `--kv-unified` (note: non-unified splits the context per slot).
 - **KV edits do not reclaim KV positions.** The model-visible view shrinks to
   `head + summary + keepTokens`, but the wire stays append-only and the slot
   keeps one KV cell per wire token. Depth therefore grows linearly with the
