@@ -7,7 +7,7 @@ compaction.
 
 Patched server: **[ilauer/llama.cpp](https://github.com/ilauer/llama.cpp)**,
 branch `kv-diff-compaction` (commits M1 `520a25a2a`, M2 `4e659a87b`, fixes
-`dc4be246c`, `2ffb5a759`, `80f9ce38f`, `149c09604`).
+`dc4be246c`, `2ffb5a759`, `80f9ce38f`, `149c09604`, drift repair `6998aa7d7`).
 
 ## How it works
 
@@ -24,6 +24,10 @@ With this plugin:
    positions (overwrite-in-place, no position shifting).
 3. The transcript on the wire stays append-only; subsequent requests reuse the
    edited KV and only prefill the small delta.
+4. The server bounds drift: after a few edits (or once enough tokens have been
+   generated), the next edit re-prefills the whole kept tail in place, so the
+   tail stays consistent with the summary instead of accumulating stale
+   context.
 
 If anything is not supported (unpatched server, unsupported model, edit
 rejected), the plugin logs the reason and falls back to standard OpenCode
@@ -98,11 +102,24 @@ positions.
 - **Edits are approximate.** Replacing a span's KV with a summary's KV drifts
   from what a true re-prefill would produce. The server bounds this with a
   repair window (re-running the KV of tokens just after the edit) and a drift
-  budget (`--kv-drift-max-edits`, `--kv-drift-max-tokens`). The drift budget is
-  reset by the post-edit resubmit-reuse path (`149c09604`) so that the edited KV
-  can keep being reused; it therefore does not bound the production
-  append-only flow. The plugin enforces the practical bound itself via
-  `maxContextRatio`, handing back to standard compaction with headroom.
+  budget (`--kv-drift-max-edits`, `--kv-drift-max-tokens`): when the budget is
+  exceeded, the next edit re-prefills the *whole* post-edit tail in place at the
+  slot's original positions, summary end-aligned at `[p1 - n, p1)`. The drift
+  counters keep accumulating across the resubmit rebases (they bound total
+  drift, not edits-per-burst) and reset only on a full-tail repair, so the
+  production append-only flow is bounded too. Verified on Gemma 4 31B: edits 1–3
+  surgical (`repaired=512`), edit 4 `reprefilled=True repaired=14999` (~5.4 s at
+  15k tokens), and the post-repair resends still reuse the KV (`cached` = LCP,
+  `prompt_n` = the new turn only) with the fact recalled. The plugin enforces a
+  second, coarser bound via `maxContextRatio`, handing back to standard
+  compaction with headroom.
+- **Single-slot serving for verified configurations.** With `-np > 1` the
+  drift repair failed on Gemma 4 in every KV layout tried (unified and
+  non-unified, 16k–65k ctx), while the same server passed the
+  edit→resend→edit→ask shape at `-np 1`; the failure tracks slot count/KV
+  layout, not the repair logic. `-np 4` is verified on a plain transformer
+  (Qwen2.5-0.5B, unified KV). Until the multi-slot path is fixed, run
+  `--parallel 1` for models with SWA/hybrid KV layouts.
 - **KV edits do not reclaim KV positions.** The model-visible view shrinks to
   `head + summary + keepTokens`, but the wire stays append-only and the slot
   keeps one KV cell per wire token. Depth therefore grows linearly with the
@@ -231,7 +248,11 @@ answered correctly every time. Controls:
   tail stays coherent; the failure is specific to facts from the edited span.
 
 So keep the tail at or below `--kv-repair-window`, or raise both together and
-accept the tail re-prefill on each edit.
+accept the tail re-prefill on each edit. In the production flow the drift
+budget covers the second case: after `--kv-drift-max-edits` edits (or
+`--kv-drift-max-tokens` generated tokens) the next edit re-prefills the whole
+kept tail in place, which restores recall from the compacted span (verified:
+`reprefilled=True`, fact recalled, resends still reuse the KV).
 
 ## Development
 
