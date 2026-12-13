@@ -76,6 +76,19 @@ export async function countTokens(baseUrl: string, content: string): Promise<num
 	return out.tokens.length
 }
 
+/**
+ * Number of special tokens the server's tokenizer prepends to any text
+ * (e.g. Gemma 4's leading <bos>). Tokenizing an empty string with
+ * add_special=true yields exactly those prefix tokens (0 on tokenizers
+ * without a BOS). KV edits must never cover them: on architectures that
+ * require the anchor, overwriting it makes the model incoherent even though
+ * the KV mechanics are correct.
+ */
+export async function countHeadSpecialTokens(baseUrl: string): Promise<number> {
+	const out = await postJson<{ tokens: unknown[] }>(baseUrl, "/tokenize", { content: "", add_special: true })
+	return out.tokens.length
+}
+
 export async function kvEdit(baseUrl: string, req: KvEditRequest): Promise<KvEditResult> {
 	return postJson<KvEditResult>(baseUrl, "/kv/edit", req)
 }

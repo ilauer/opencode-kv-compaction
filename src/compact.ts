@@ -1,6 +1,6 @@
 // Core KV-compaction flow, independent of the OpenCode runtime so it can be
 // exercised standalone (see /tmp/opencode/plugin-hook-test.ts).
-import { countChatTokens, countTokens, getSlots, kvEdit } from "./kv"
+import { countChatTokens, countHeadSpecialTokens, countTokens, getSlots, kvEdit } from "./kv"
 
 export interface CompactEvent {
 	sessionID: string
@@ -92,8 +92,14 @@ export async function runKvCompaction(deps: CompactDeps, event: CompactEvent): P
 	const { cut, p1 } = await findCut(baseUrl, systemMsg, msgs, total, keepTokens, log)
 	if (cut >= msgs.length) return "skip: nothing to compact (cut reached transcript end)"
 
-	// p0 = position right after the system block.
-	const p0 = systemMsg ? await countChatTokens(baseUrl, [systemMsg]) : 0
+	// p0 = position right after the system block. Never let the edit cover the
+	// leading special tokens (e.g. Gemma 4's <bos>): without a system message
+	// p0 would be 0 and clobber the anchor, which makes anchor-requiring
+	// architectures incoherent after the edit. countChatTokens already includes
+	// the template's specials (the server counts with add_special=true); the
+	// empty-string probe covers the no-system case.
+	const head = await countHeadSpecialTokens(baseUrl)
+	const p0 = systemMsg ? Math.max(await countChatTokens(baseUrl, [systemMsg]), head) : head
 	const span = p1 - p0
 	if (span <= 0) return `skip: empty span (p0=${p0}, p1=${p1})`
 	log(`span [${p0}, ${p1}) = ${span} tokens over ${cut}/${msgs.length} messages`)
