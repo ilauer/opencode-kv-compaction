@@ -10,8 +10,23 @@ export interface KvCompactionOptions {
 	serverUrl?: string
 	/** Pin the slot to edit. Default: auto-pick (busiest idle slot with cached KV). */
 	slotId?: number
-	/** Tokens of the transcript tail to keep uncompacted. Default: 15000 (OpenCode's default keep). */
+	/**
+	 * Tokens of the transcript tail to keep uncompacted. Default: 512 (matches
+	 * the server's default --kv-repair-window). A larger tail stays
+	 * stale-contextualized after the edit: the repair window only refreshes the
+	 * first --kv-repair-window tokens after the edited span, so facts from the
+	 * compacted span can no longer be recalled from a long kept tail. Raise it
+	 * only together with --kv-repair-window, and expect the edit to cost a
+	 * re-prefill of the tail (see README, Benchmarks).
+	 */
 	keepTokens?: number
+	/**
+	 * Fraction of the server context at which to stop editing the KV and fall
+	 * back to standard compaction, which rewrites the wire and reclaims KV
+	 * positions. KV compaction keeps the wire append-only, so without this the
+	 * session would hit the server's context limit. Default: 0.85.
+	 */
+	maxContextRatio?: number
 	/** Master switch. Default: true. */
 	enabled?: boolean
 	/** Verbose logging to the OpenCode log. Default: true. */
@@ -23,7 +38,8 @@ export default Plugin.define({
 	async setup(ctx) {
 		const opts = (ctx.options ?? {}) as KvCompactionOptions
 		const baseUrl = opts.serverUrl ?? "http://127.0.0.1:8080"
-		const keepTokens = opts.keepTokens ?? 15_000
+		const keepTokens = opts.keepTokens ?? 512
+		const maxContextRatio = opts.maxContextRatio ?? 0.85
 		const enabled = opts.enabled !== false
 		const verbose = opts.verbose !== false
 
@@ -44,6 +60,7 @@ export default Plugin.define({
 					{
 						baseUrl,
 						keepTokens,
+						maxContextRatio,
 						slotId: opts.slotId,
 						log,
 						generate: async (prompt, model) => {

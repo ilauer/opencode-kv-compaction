@@ -44,6 +44,19 @@ async function postJson<T>(baseUrl: string, path: string, body: unknown): Promis
 	return (await res.json()) as T
 }
 
+/**
+ * Context size the server is servicing (positions per slot). KV compaction does
+ * not reclaim KV positions, so callers use this to fall back to a real
+ * (wire-rewriting) compaction before the session outgrows the context.
+ * Returns 0 when the server does not report it.
+ */
+export async function getContextSize(baseUrl: string): Promise<number> {
+	const res = await fetch(url(baseUrl, "/props"))
+	if (!res.ok) throw new Error(`llama-server /props failed: HTTP ${res.status}`)
+	const raw = (await res.json()) as { default_generation_settings?: { n_ctx?: number } }
+	return raw.default_generation_settings?.n_ctx ?? 0
+}
+
 export async function getSlots(baseUrl: string): Promise<KvSlot[]> {
 	const res = await fetch(url(baseUrl, "/slots"))
 	if (!res.ok) throw new Error(`llama-server /slots failed: HTTP ${res.status}`)

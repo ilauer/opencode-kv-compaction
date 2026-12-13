@@ -37,7 +37,7 @@ compaction. It never fails a session.
   `--kv-repair-window 512`, `--kv-drift-max-edits`, `--kv-drift-max-tokens`.
 - `GET /slots` and `POST /slots/:id?action=erase` need `--slot-save-path` set
   for the plugin's slot bookkeeping (the plugin itself only uses `/slots`,
-  `/tokenize`, `/chat/completions/input_tokens` and `/kv/edit`).
+  `/tokenize`, `/chat/completions/input_tokens`, `/props` and `/kv/edit`).
 
 ## Configuration
 
@@ -50,12 +50,27 @@ compaction. It never fails a session.
       "serverUrl": "http://127.0.0.1:8080", // patched llama-server (default)
       "enabled": true,                       // master switch (default true)
       "verbose": true,                      // log to the OpenCode log
-      "keepTokens": 15000,                  // transcript tail kept uncompacted
+      "keepTokens": 512,                    // transcript tail kept uncompacted (default 512)
+      "maxContextRatio": 0.85,              // fall back to standard compaction near the limit
       "slotId": 0                           // pin a slot; default: auto-pick
     }
   }]
 }
 ```
+
+`keepTokens` should stay at or below the server's `--kv-repair-window`
+(default 512): the repair window is what re-contextualizes the kept tail
+against the summary, so a longer kept tail silently reintroduces facts from the
+compacted span. If the session needs a longer recent tail, raise both together
+(e.g. `--kv-repair-window 8192` and `keepTokens: 8192`) and expect each edit to
+cost a re-prefill of that tail — still cheaper than re-prefilling the whole
+view, but no longer ~1 s. See [Benchmarks](#benchmarks).
+
+`maxContextRatio` exists because KV edits free positions in the model's *view*
+but not in the KV cache: the wire stays append-only and depth grows with the
+session. Near the context limit the plugin returns without editing, so OpenCode
+performs a standard compaction that rewrites the wire and reclaims the
+positions.
 
 ## Limitations
 
@@ -83,8 +98,21 @@ compaction. It never fails a session.
 - **Edits are approximate.** Replacing a span's KV with a summary's KV drifts
   from what a true re-prefill would produce. The server bounds this with a
   repair window (re-running the KV of tokens just after the edit) and a drift
-  budget (after `--kv-drift-max-edits` edits or `--kv-drift-max-tokens`
-  generated tokens, the slot is force-re-prefilled).
+  budget (`--kv-drift-max-edits`, `--kv-drift-max-tokens`). The drift budget is
+  reset by the post-edit resubmit-reuse path (`149c09604`) so that the edited KV
+  can keep being reused; it therefore does not bound the production
+  append-only flow. The plugin enforces the practical bound itself via
+  `maxContextRatio`, handing back to standard compaction with headroom.
+- **KV edits do not reclaim KV positions.** The model-visible view shrinks to
+  `head + summary + keepTokens`, but the wire stays append-only and the slot
+  keeps one KV cell per wire token. Depth therefore grows linearly with the
+  session (measured ~615 tokens/turn with ~600-token turns) until a standard
+  compaction rewrites the wire. Without `maxContextRatio`, a session hits the
+  server's context limit and requests fail with `400 ... exceeds the available
+  context size` (observed at ~80 turns from a 16k-token start on a 65,536-token
+  server). This is the central trade-off of the approach: cheap compaction at
+  the cost of no window reclamation; vanilla compaction sawtooths depth between
+  `keepTokens` and the compaction threshold but pays a full re-prefill.
 - **Tokens prefilled before an edit keep stale contextualization.** The KV of
   tokens cached *before* an edit was computed against the pre-edit prefix; the
   repair window only refreshes the `--kv-repair-window` tokens immediately
@@ -93,9 +121,8 @@ compaction. It never fails a session.
   on Gemma 4: a fresh prefill of the identical view answers correctly, the
   edited slot does not, beyond the repair window). The production shape avoids
   this: post-compaction questions are *new* tokens evaluated fresh against the
-  edited KV, and the plugin performs one edit per compaction with drift-budget
-  re-prefill as the backstop. Do not reuse pre-edit prompt cells for semantic
-  probes.
+  edited KV, and the plugin keeps `keepTokens` at or below the repair window.
+  Do not reuse pre-edit prompt cells for semantic probes.
 - **Edits must leave a recent tail.** A span may not reach the very end of the
   prompt (`p1 < end`); the server rejects tail-inclusive edits with a 400.
   Freeing the last cached position would break the position-continuity check
@@ -121,6 +148,90 @@ compaction. It never fails a session.
 - **Text-only transcripts.** Messages without text parts are skipped when
   aligning the transcript to slot tokens.
 - **Draft models and multimodal slots** are rejected by the server.
+
+## Benchmarks
+
+Two harnesses in [`bench/`](bench) drive a live patched server. Both follow
+llama-bench's pp/tg conventions and read the server's own `timings` block;
+`llama-bench` itself cannot drive `/kv/edit`.
+
+Reference machine: RTX 4090 24 GB, `gemma-4-31B-it-UD-Q4_K_XL` (22.5 GB VRAM,
+context 65,536, 4 slots), server flags `--kv-repair-window 512
+--no-cache-idle-slots --slot-save-path ...`.
+
+### Compaction cost at increasing context sizes
+
+Prime the slot with a pre-compaction transcript of `N` tokens, then compare:
+
+- **vanilla** — send the stock post-compaction view
+  `head + summary + 15k tail + question`; it shares almost no prefix with the
+  primed slot, so the whole view is re-prefilled.
+- **patched** — `POST /kv/edit` the compacted span, then resend the append-only
+  transcript plus the question; only the question is evaluated.
+
+```sh
+python3 bench/context_size.py http://127.0.0.1:8080 20480,32768,49152,61440 15000
+```
+
+| Wire prompt N | Vanilla prefill | Vanilla total* | Patched prefill | Edit | Patched total* | Speedup |
+|---|---|---|---|---|---|---|
+| 20,490 | 18,584 tok / 23.0 s (808 t/s) | 24.3 s | 13 tok / 1.25 s | 0.74 s | 3.6 s | 6.7× |
+| 32,762 | 18,584 tok / 23.4 s (793 t/s) | 24.7 s | 13 tok / 1.24 s | 0.76 s | 3.6 s | 6.9× |
+| 49,168 | 18,584 tok / 24.3 s (764 t/s) | 25.6 s | 13 tok / 1.22 s | 0.78 s | 3.6 s | 7.2× |
+| 61,440 | 18,584 tok / 25.5 s (729 t/s) | 26.8 s | 13 tok / 1.22 s | 0.80 s | 3.6 s | 7.5× |
+
+\* includes the same 16-token generation both ways. Generation speed after
+compaction was identical (6.2–6.5 t/s), so the deeper patched KV costs nothing
+per token.
+
+### Session growth rate
+
+`bench/session_growth.py` simulates an agentic session: each turn appends a
+~600-token block and asks a question; compaction triggers when the effective
+context reaches a threshold. It reports wire length, KV depth, prefill tokens
+and time, cache reuse, and generation t/s per turn.
+
+```sh
+python3 bench/session_growth.py http://127.0.0.1:8080 \
+  --keep 15000 --threshold 24000 --delta 600 --turns 42 --initial 16000
+```
+
+42 turns, `keep=15000`, threshold 24k, ~14 turns between compactions:
+
+| | Compactions | Compaction cost | Total wall | Avg turn | Total prefill | Max KV depth |
+|---|---|---|---|---|---|---|
+| patched | 3 | 5.6 s (3 × ~1.8 s edits) | 104.4 s | 2.48 s | 25,704 tok / 82.0 s | 41,831 |
+| vanilla | 3 | ~72 s (3 × ~24 s re-prefills) | 148.7 s | 3.54 s | 55,177 tok / 126.3 s | 23,996 |
+
+The per-compaction win is ~13× (1.8 s edit vs ~24 s re-prefill), but between
+compactions both modes pay the same 612-token/turn prefill, so the end-to-end
+win over 42 turns is ~30 % wall clock. **What does not shrink is depth:** the
+patched run's KV depth grew 16.6k → 65.2k over 80 turns (~615 tokens/turn) and
+the next request failed with `400: request (65812 tokens) exceeds the available
+context size (65536 tokens)`. Vanilla's depth sawtooths between `keepTokens`
+and the threshold because every compaction rewrites the wire.
+
+That is why the plugin defaults `maxContextRatio: 0.85`: it lets a real
+compaction rewrite the wire (and reclaim depth) before the limit, instead of
+failing the session. With it, steady-state cost is a ~1.8 s edit per
+compaction plus one full re-prefill every time depth approaches 85 % of the
+context.
+
+### Compaction quality
+
+The benchmarks also probe answer quality, which is where `keepTokens` matters.
+With a 15k kept tail and a 512-token repair window, patched runs failed to
+recall a fact that existed only in the compacted span (answered "I do not know
+the secret code word", twice degenerating to "I do la la la…"), while vanilla
+answered correctly every time. Controls:
+
+- `keepTokens = 1024` (tail inside the repair window): patched answers
+  `PAPAYA` ✅
+- a question about the *kept tail* with `keepTokens = 15000`: correct — the
+  tail stays coherent; the failure is specific to facts from the edited span.
+
+So keep the tail at or below `--kv-repair-window`, or raise both together and
+accept the tail re-prefill on each edit.
 
 ## Development
 

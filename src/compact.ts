@@ -1,6 +1,6 @@
 // Core KV-compaction flow, independent of the OpenCode runtime so it can be
 // exercised standalone (see /tmp/opencode/plugin-hook-test.ts).
-import { countChatTokens, countHeadSpecialTokens, countTokens, getSlots, kvEdit } from "./kv"
+import { countChatTokens, countHeadSpecialTokens, countTokens, getContextSize, getSlots, kvEdit } from "./kv"
 
 export interface CompactEvent {
 	sessionID: string
@@ -14,6 +14,14 @@ export interface CompactEvent {
 export interface CompactDeps {
 	baseUrl: string
 	keepTokens: number
+	/**
+	 * Fraction of the server context at which the plugin stops editing the KV
+	 * and falls back to standard (wire-rewriting) compaction. KV edits keep the
+	 * wire append-only and free positions in the model's view, but they do not
+	 * reclaim KV positions: depth grows with the wire until a real compaction.
+	 * Default: 0.85.
+	 */
+	maxContextRatio?: number
 	slotId?: number
 	/** Summarize a conversation segment; returns the summary text. */
 	generate: (prompt: string, model: CompactEvent["model"]) => Promise<string>
@@ -114,6 +122,18 @@ export async function runKvCompaction(deps: CompactDeps, event: CompactEvent): P
 					.sort((a, b) => b.n_prompt_tokens - a.n_prompt_tokens)[0]
 	if (!slot) return "skip: no suitable slot found"
 	if (slot.n_prompt_tokens < p1) return `skip: slot ${slot.id} cached ${slot.n_prompt_tokens} tokens (< p1=${p1})`
+
+	// KV edits do not reclaim KV positions: the wire stays append-only and the
+	// slot keeps one cell per wire token, so depth grows with the session while
+	// only the model-visible view shrinks. Near the context limit, hand back to
+	// standard compaction so the wire (and the depth) is rewritten. Do this with
+	// headroom: the standard summarization request itself carries the transcript.
+	const maxContextRatio = deps.maxContextRatio ?? 0.85
+	const ctx = await getContextSize(baseUrl).catch(() => 0)
+	const depth = Math.max(slot.n_prompt_tokens, total)
+	if (ctx > 0 && depth > ctx * maxContextRatio) {
+		return `skip: KV depth ${depth} near context ${ctx} (ratio ${maxContextRatio}); falling back to standard compaction to reclaim positions`
+	}
 	log(`editing slot ${slot.id} (n_prompt_tokens=${slot.n_prompt_tokens})`)
 
 	// 4. Summarize the compacted span with the session's model.
