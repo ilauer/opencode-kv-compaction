@@ -7,7 +7,7 @@ compaction.
 
 Patched server: **[ilauer/llama.cpp](https://github.com/ilauer/llama.cpp)**,
 branch `kv-diff-compaction` (commits M1 `520a25a2a`, M2 `4e659a87b`, fixes
-`dc4be246c`, `2ffb5a759`, `80f9ce38f`).
+`dc4be246c`, `2ffb5a759`, `80f9ce38f`, `149c09604`).
 
 ## How it works
 
@@ -76,7 +76,7 @@ compaction. It never fails a session.
   |---|---|---|
   | Plain transformers (Llama, Qwen2/2.5, Mistral, Gemma 1-3, ...) | ✅ | standard per-position KV |
   | M-RoPE / multimodal (Qwen2-VL, ...) | ✅ | position checks gated by `skip_pos_continuity` |
-  | Gemma 4 | ✅ verified 2026-12-12 | attention-only "hybrid attention" (SWA + global); KV-shared layers read the writing layers' KV, so edits stay consistent. Validated on `gemma-4-26B-A4B-it-UD-IQ4_XS`: single mid-span edit + append-only resend answers from edited KV with `prompt_n` ≈ question tail only; plugin-shape test (whole-message span incl. chat markers, plain-text summary) passes; drift-budget re-prefill and repair-window suites pass. Caveat: tokens prefilled *before* an edit keep stale context beyond the repair window (see limitations). Requires `2ffb5a759` (SWA reuse-gate fix) for post-edit cache reuse |
+  | Gemma 4 | ✅ verified 2026-12-12 | attention-only "hybrid attention" (SWA + global); KV-shared layers read the writing layers' KV, so edits stay consistent. Validated on `gemma-4-26B-A4B-it-UD-IQ4_XS` and `gemma-4-31B-it-UD-Q4_K_XL`: single mid-span edit + append-only resend answers from edited KV with `prompt_n` ≈ question tail only and `cached_tokens` = the post-edit prefix; plugin-shape tests (with and without a system message, whole-message spans incl. chat markers, plain-text summary) pass; drift-budget re-prefill and repair-window suites pass. Requires `149c09604` (post-edit KV reuse on resubmit) to avoid re-prefilling the suffix. Caveat: tokens prefilled *before* an edit keep stale context beyond the repair window (see limitations). Requires `2ffb5a759` (SWA reuse-gate fix) for post-edit cache reuse |
   | Mamba, RWKV | ❌ | fully recurrent |
   | Jamba, Falcon-H1, Qwen3-Next, Qwen3.5, Qwen4-Exp, Kimi Linear/K3, Nemotron-H, LFM2/3, Inkling 2, ... | ❌ | attention + SSM/recurrent hybrid; rolling state absorbs removed spans |
 - **Idle-slot caching must be off** on the server (`--no-cache-idle-slots`).
@@ -113,6 +113,11 @@ compaction. It never fails a session.
   budget, but the force-re-prefill view (plain-text summaries spliced into
   the transcript) can degrade answer quality; the plugin performs one edit
   per compaction, which is the verified-good path.
+- **Leading special tokens are never edited.** The plugin probes the server
+  (`/tokenize` with an empty string, `add_special: true`) and clamps `p0` past
+  any leading specials — e.g. Gemma 4's `<bos>`. Anchor-requiring
+  architectures degrade if the position-0 `<bos>` KV is overwritten,
+  independent of the KV-edit mechanics (verified on Gemma 4).
 - **Text-only transcripts.** Messages without text parts are skipped when
   aligning the transcript to slot tokens.
 - **Draft models and multimodal slots** are rejected by the server.
