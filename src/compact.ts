@@ -138,6 +138,12 @@ async function findCut(
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
+// How long to keep polling for the expected prompt hash to appear on a slot.
+// The compaction hook often fires before the turn's request has landed on a
+// slot; observed hook-to-land deltas were 0.4–2.6 s, so ~6 s leaves margin.
+const LANDING_POLL_MS = 200
+const LANDING_ATTEMPTS = 30
+
 /**
  * Find the slot that holds this session's last request.
  *
@@ -151,8 +157,10 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
  *
  * When the matching slot is still `is_processing` (the HTTP stream outlives
  * message persistence) we wait for it to finish — up to ~20 s, since a turn's
- * stream may still be draining. When no slot carries the hash at all there is
- * nothing to wait for: refuse immediately rather than edit another slot.
+ * stream may still be draining. When no slot carries the hash yet the hook
+ * usually fired before this turn's request landed on a slot (observed deltas
+ * up to ~2.6 s), so we poll briefly (~6 s) before concluding the KV was
+ * evicted or taken by another request and refusing.
  *
  * Fallback (servers without hashes): the slot's `n_prompt_tokens` is the
  * rendered prompt plus the tokens it generated, so it matches `wireTotal` from
@@ -165,6 +173,7 @@ async function findSessionSlot(deps: CompactDeps, wireTotal: number, expectedHas
 	const tol = 128
 	// hash path waits longer (stream drain); heuristic path gives up quickly
 	const maxAttempts = expectedHash ? 100 : 15
+	let landMisses = 0
 	for (let attempt = 0; attempt < maxAttempts; attempt++) {
 		const slots = await getSlots(baseUrl)
 		if (deps.slotId != null) {
@@ -192,9 +201,18 @@ async function findSessionSlot(deps: CompactDeps, wireTotal: number, expectedHas
 				return null
 			}
 			if (slots.some((s) => s.prompt_hash)) {
-				// hashes reported, no slot carries ours: the KV was evicted or another
-				// request took the slot; refuse rather than edit another slot
-				log(`no slot with prompt_hash=${expectedHash.slice(0, 12)} (slots=${describe(slots)})`)
+				// hashes reported, none carries ours. Usually the request just
+				// hasn't landed yet (hook fires early): poll briefly before
+				// concluding the KV was evicted or taken by another request.
+				if (landMisses === 0) {
+					log(`no slot with prompt_hash=${expectedHash.slice(0, 12)} yet; waiting for the request to land (slots=${describe(slots)})`)
+				}
+				landMisses++
+				if (landMisses < LANDING_ATTEMPTS) {
+					await sleep(LANDING_POLL_MS)
+					continue
+				}
+				log(`no slot with prompt_hash=${expectedHash.slice(0, 12)} after ~${(LANDING_ATTEMPTS * LANDING_POLL_MS) / 1000}s (slots=${describe(slots)})`)
 				return null
 			}
 			// no slot reports hashes: fall through to the count heuristic below
