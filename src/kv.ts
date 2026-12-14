@@ -10,6 +10,12 @@ export interface KvSlot {
 	id: number
 	n_prompt_tokens: number
 	is_processing: boolean
+	/**
+	 * SHA-256 of the rendered prompt the slot's KV holds (prompt portion only;
+	 * generated tokens are excluded). Matches the prompt_hash of the token-count
+	 * endpoint for the same rendered prompt. Absent on servers without the patch.
+	 */
+	prompt_hash?: string
 }
 
 export interface KvEditRequest {
@@ -25,6 +31,13 @@ export interface KvEditResult {
 	n_tokens_repaired: number
 	reprefilled: boolean
 	t_ms: number
+	/**
+	 * SHA-256 of the slot's rendered prompt at the time of the edit (same token
+	 * list as /slots' prompt_hash). Compare against the prompt_hash from the
+	 * token-count endpoint for the wire you last sent: a mismatch means another
+	 * request was processed on this slot in between.
+	 */
+	prompt_hash?: string
 }
 
 function url(baseUrl: string, path: string): string {
@@ -65,7 +78,19 @@ export async function getSlots(baseUrl: string): Promise<KvSlot[]> {
 		id: s.id as number,
 		n_prompt_tokens: (s.n_prompt_tokens as number) ?? 0,
 		is_processing: (s.is_processing as boolean) ?? false,
+		prompt_hash: typeof s.prompt_hash === "string" ? (s.prompt_hash as string) : undefined,
 	}))
+}
+
+export interface ChatTokenCount {
+	tokens: number
+	/**
+	 * SHA-256 of the rendered prompt (the server hashes the exact token list it
+	 * counted). Matches /slots' prompt_hash for the same rendered prompt, which
+	 * is how a slot holding this session's KV is identified unambiguously.
+	 * Absent on servers without the patch.
+	 */
+	prompt_hash?: string
 }
 
 /**
@@ -75,15 +100,28 @@ export async function getSlots(baseUrl: string): Promise<KvSlot[]> {
  * prompt.tokens where this prefix ends, as long as the slot's cached prompt was
  * rendered through the same template with the same tools.
  */
-export async function countChatTokens(
+export async function countChatTokensFull(
 	baseUrl: string,
-	messages: Array<{ role: string; content: string }>,
+	// OpenAI-style messages; content may be a string or an array of content
+	// parts. Extra per-message fields (tool_calls, tool_call_id, ...) pass
+	// through when the caller's type carries them, so the server renders exactly
+	// the captured wire body.
+	messages: Array<{ role?: string; content?: unknown }>,
 	tools?: ReadonlyArray<Record<string, unknown>>,
-): Promise<number> {
+): Promise<ChatTokenCount> {
 	const body: Record<string, unknown> = { messages, stream: false }
 	if (tools && tools.length > 0) body.tools = tools
-	const out = await postJson<{ input_tokens: number }>(baseUrl, "/chat/completions/input_tokens", body)
-	return out.input_tokens
+	const out = await postJson<{ input_tokens: number; prompt_hash?: string }>(baseUrl, "/chat/completions/input_tokens", body)
+	return { tokens: out.input_tokens, prompt_hash: out.prompt_hash }
+}
+
+/** Token count only (see countChatTokensFull for the rendered-prompt hash). */
+export async function countChatTokens(
+	baseUrl: string,
+	messages: Array<{ role?: string; content?: unknown }>,
+	tools?: ReadonlyArray<Record<string, unknown>>,
+): Promise<number> {
+	return (await countChatTokensFull(baseUrl, messages, tools)).tokens
 }
 
 /** Raw token count of a text snippet via /tokenize (no chat template). */

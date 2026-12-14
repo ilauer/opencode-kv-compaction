@@ -6,7 +6,7 @@
 // sent, so we align on that captured wire body whenever possible. Re-rendering
 // the hook's message objects is only a fallback, and it is lossy (tool results,
 // tool calls and reasoning parts are not reproduced), hence the guard below.
-import { countChatTokens, countHeadSpecialTokens, countTokens, getContextSize, getSlots, kvEdit } from "./kv"
+import { countChatTokens, countChatTokensFull, countHeadSpecialTokens, countTokens, getContextSize, getSlots, kvEdit } from "./kv"
 
 export interface CompactEvent {
 	sessionID: string
@@ -139,13 +139,24 @@ async function findCut(
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 /**
- * Find the slot that holds this session's last request. The slot's
- * `n_prompt_tokens` is the rendered prompt of that request plus the tokens it
- * generated, so it matches `wireTotal` within the generation length. Right
- * after a turn the slot may still be marked `is_processing` (the HTTP stream
- * outlives message persistence), so retry briefly before giving up.
+ * Find the slot that holds this session's last request.
+ *
+ * Primary match is the rendered-prompt hash: the slot's `prompt_hash` covers
+ * exactly the prompt portion of its KV (generated tokens excluded), the same
+ * token list the count endpoint hashes, so an exact match identifies the
+ * session's KV even when several slots hold similar-sized prompts. When the
+ * server reports hashes but none match, this session's prompt is not cached in
+ * an idle slot (or another request took it); editing any other slot would
+ * corrupt it, so we give up instead of guessing.
+ *
+ * Fallback (servers without hashes): the slot's `n_prompt_tokens` is the
+ * rendered prompt plus the tokens it generated, so it matches `wireTotal` from
+ * above within the generation length — only accept slots at or above
+ * `wireTotal - tol`. Right after a turn the slot may still be marked
+ * `is_processing` (the HTTP stream outlives message persistence), so retry
+ * briefly before giving up.
  */
-async function findSessionSlot(deps: CompactDeps, wireTotal: number) {
+async function findSessionSlot(deps: CompactDeps, wireTotal: number, expectedHash?: string) {
 	const { baseUrl, log } = deps
 	const tol = 128
 	for (let attempt = 0; attempt < 15; attempt++) {
@@ -154,24 +165,40 @@ async function findSessionSlot(deps: CompactDeps, wireTotal: number) {
 			const s = slots.find((x) => x.id === deps.slotId)
 			return s && !s.is_processing ? s : null
 		}
+		const describe = (list: typeof slots) =>
+			list.map((s) => `${s.id}:${s.n_prompt_tokens}${s.is_processing ? "*" : ""}${s.prompt_hash ? `#${s.prompt_hash.slice(0, 8)}` : ""}`).join(",")
+
+		if (expectedHash) {
+			const byHash = slots.find((s) => !s.is_processing && s.prompt_hash === expectedHash)
+			if (byHash) {
+				log(`slot match by prompt_hash: id=${byHash.id} n_prompt_tokens=${byHash.n_prompt_tokens} hash=${expectedHash.slice(0, 12)}`)
+				return byHash
+			}
+			if (slots.some((s) => s.prompt_hash)) {
+				// hashes reported but nothing matched: keep waiting briefly (the slot may
+				// still be finishing the turn), then refuse rather than edit another slot
+				if (attempt < 14) {
+					await sleep(200)
+					continue
+				}
+				log(`no idle slot with prompt_hash=${expectedHash.slice(0, 12)} (slots=${describe(slots)})`)
+				return null
+			}
+			// no slot reports hashes: fall through to the count heuristic below
+		}
+
 		const cands = slots
-			.filter((s) => !s.is_processing && Math.abs(s.n_prompt_tokens - wireTotal) <= tol + 4096)
+			.filter((s) => !s.is_processing && s.n_prompt_tokens >= wireTotal - tol && s.n_prompt_tokens <= wireTotal + tol + 4096)
 			.sort((a, b) => Math.abs(a.n_prompt_tokens - wireTotal) - Math.abs(b.n_prompt_tokens - wireTotal))
 		const best = cands[0]
-		if (best && best.n_prompt_tokens >= wireTotal - tol) {
+		if (best) {
 			log(
-				`slot match: id=${best.id} n_prompt_tokens=${best.n_prompt_tokens} (wire=${wireTotal}, all=${slots
-					.map((s) => `${s.id}:${s.n_prompt_tokens}${s.is_processing ? "*" : ""}`)
-					.join(",")})`,
+				`slot match: id=${best.id} n_prompt_tokens=${best.n_prompt_tokens} (wire=${wireTotal}, all=${describe(slots)})`,
 			)
 			return best
 		}
 		if (attempt === 0) {
-			log(
-				`waiting for slot: wire=${wireTotal} slots=${slots
-					.map((s) => `${s.id}:${s.n_prompt_tokens}${s.is_processing ? "*" : ""}`)
-					.join(",")}`,
-			)
+			log(`waiting for slot: wire=${wireTotal} slots=${describe(slots)}`)
 		}
 		await sleep(200)
 	}
@@ -182,7 +209,7 @@ async function findSessionSlot(deps: CompactDeps, wireTotal: number) {
 async function finishCompaction(
 	deps: CompactDeps,
 	event: CompactEvent,
-	args: { p0: number; p1: number; wireTotal: number; droppedText: string; align: string; detail: string },
+	args: { p0: number; p1: number; wireTotal: number; droppedText: string; align: string; detail: string; promptHash?: string },
 ): Promise<string> {
 	const { baseUrl, log } = deps
 	const { p0, p1 } = args
@@ -193,7 +220,7 @@ async function finishCompaction(
 	// Pick the slot that holds this session's prompt (not just the fullest slot:
 	// other sessions' slots can be larger, and ours is still `is_processing`
 	// while the response stream is open).
-	const slot = await findSessionSlot(deps, args.wireTotal)
+	const slot = await findSessionSlot(deps, args.wireTotal, args.promptHash)
 	if (!slot) return `skip: no idle slot holding this session's prompt (wire=${args.wireTotal})`
 	if (slot.n_prompt_tokens < p1) return `skip: slot ${slot.id} cached ${slot.n_prompt_tokens} tokens (< p1=${p1})`
 
@@ -242,6 +269,14 @@ async function finishCompaction(
 			`repaired=${res.n_tokens_repaired} reprefilled=${res.reprefilled} t_ms=${res.t_ms.toFixed(1)}`,
 	)
 
+	// The server hashes the slot's prompt before applying the edit. A mismatch
+	// means another request was processed on the slot between the count and the
+	// edit, so the edit acted on a stale KV: the slot is now inconsistent, but
+	// our session's KV is untouched — hand back to standard compaction.
+	if (args.promptHash && res.prompt_hash && res.prompt_hash !== args.promptHash) {
+		return `skip: slot ${slot.id} prompt_hash changed under us (edit hash=${res.prompt_hash.slice(0, 12)} != expected=${args.promptHash.slice(0, 12)}); falling back to standard compaction`
+	}
+
 	// Record the compaction; OpenCode skips the model call.
 	event.result = { summary, metadata: { kvEdit: { slot: slot.id, p0, p1, span, nSummary, align: args.align } } }
 	return `ok: edited slot ${slot.id} [${p0}, ${p1}) with ${nSummary}-token summary (${args.align} alignment)`
@@ -256,6 +291,21 @@ async function runWireCompaction(deps: CompactDeps, event: CompactEvent, wire: W
 	const tools = wire.tools ?? []
 	const total = await countChatTokens(baseUrl, msgs, tools)
 	log(`wire transcript: ${msgs.length} messages, ${total} rendered tokens (${tools.length} tools)`)
+
+	// Expected slot hash: have the server render the RAW wire body (structured
+	// content and tool_calls fields included — the flattening above is lossy and
+	// would hash a different token list). This renders exactly the tokens the
+	// slot holds for the captured request.
+	let promptHash: string | undefined
+	try {
+		const full = await countChatTokensFull(baseUrl, wire.messages, tools)
+		promptHash = full.prompt_hash
+		if (promptHash && full.tokens !== total) {
+			log(`note: raw-wire render is ${full.tokens} tokens vs flattened ${total} (flattening is lossy)`)
+		}
+	} catch (err) {
+		log(`raw-wire hash unavailable (${err instanceof Error ? err.message : String(err)}); falling back to count matching`)
+	}
 
 	// Leading system messages (system + tool schemas) are the anchored head.
 	let nSys = 0
@@ -297,6 +347,7 @@ async function runWireCompaction(deps: CompactDeps, event: CompactEvent, wire: W
 		droppedText,
 		align: "wire",
 		detail: `wire cut at ${cut}/${msgs.length}`,
+		promptHash,
 	})
 }
 
