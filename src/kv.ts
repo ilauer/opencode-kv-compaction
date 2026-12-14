@@ -57,6 +57,22 @@ function url(baseUrl: string, path: string): string {
 	return `${baseUrl.replace(/\/+$/, "")}${path}`
 }
 
+/**
+ * Non-2xx response from a llama-server endpoint. Carries the HTTP status so
+ * callers can classify the server's deterministic rejections (400 invalid
+ * request, 501 not supported, 500 server failure) from transient ones.
+ */
+export class HttpError extends Error {
+	constructor(
+		public readonly path: string,
+		public readonly status: number,
+		message: string,
+	) {
+		super(message)
+		this.name = "HttpError"
+	}
+}
+
 async function postJson<T>(baseUrl: string, path: string, body: unknown): Promise<T> {
 	const res = await fetch(url(baseUrl, path), {
 		method: "POST",
@@ -65,7 +81,7 @@ async function postJson<T>(baseUrl: string, path: string, body: unknown): Promis
 	})
 	if (!res.ok) {
 		const text = await res.text().catch(() => "")
-		throw new Error(`llama-server ${path} failed: HTTP ${res.status} ${text.slice(0, 300)}`)
+		throw new HttpError(path, res.status, `llama-server ${path} failed: HTTP ${res.status} ${text.slice(0, 300)}`)
 	}
 	return (await res.json()) as T
 }

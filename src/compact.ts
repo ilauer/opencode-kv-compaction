@@ -6,7 +6,7 @@
 // sent, so we align on that captured wire body whenever possible. Re-rendering
 // the hook's message objects is only a fallback, and it is lossy (tool results,
 // tool calls and reasoning parts are not reproduced), hence the guard below.
-import { countChatTokens, countChatTokensFull, countHeadSpecialTokens, countTokens, getContextSize, getSlots, kvEdit } from "./kv"
+import { countChatTokens, countChatTokensFull, countHeadSpecialTokens, countTokens, getContextSize, getSlots, HttpError, kvEdit, type KvEditResult } from "./kv"
 
 export interface CompactEvent {
 	sessionID: string
@@ -286,7 +286,22 @@ export async function finishCompaction(
 	}
 
 	// Direct the KV edit.
-	const res = await kvEdit(baseUrl, { id_slot: slot.id, p0, p1, summary })
+	// Fail soft on the server's deterministic rejections: 400 (invalid request),
+	// 501 (configuration not supported) and 500 (slot failure) come from server
+	// state or config, so the event-alignment retry would hit the same rejection
+	// after paying for a second summarize call. Hand back to standard compaction
+	// instead. Anything else (network errors, transient 5xx) keeps the existing
+	// throw-and-retry behavior.
+	let res: KvEditResult
+	try {
+		res = await kvEdit(baseUrl, { id_slot: slot.id, p0, p1, summary })
+	} catch (err) {
+		const status = err instanceof HttpError ? err.status : undefined
+		if (status === 400 || status === 500 || status === 501) {
+			return `skip: kv/edit rejected with HTTP ${status} (${err instanceof Error ? err.message : String(err)}); falling back to standard compaction`
+		}
+		throw err
+	}
 	log(
 		`kv/edit ok: slot=${res.id_slot} summary_tokens=${res.n_summary_tokens} ` +
 			`repaired=${res.n_tokens_repaired} reprefilled=${res.reprefilled} t_ms=${res.t_ms.toFixed(1)}`,
