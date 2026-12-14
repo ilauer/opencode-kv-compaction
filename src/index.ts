@@ -2,6 +2,7 @@ import { appendFileSync, mkdirSync } from "node:fs"
 import { dirname } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { runKvCompaction } from "./compact"
+import { beginTurnWatch, noteCompactionHook, type SlotWatchOptions } from "./slotwatch"
 
 // ---------------------------------------------------------------------------
 // Options (opencode.json: { "plugins": [{ "package": "...", "options": {...} }] })
@@ -48,6 +49,16 @@ export interface KvCompactionOptions {
 	captureWire?: boolean
 	/** Capture file for `captureWire`. Default: /tmp/opencode/kv-wire.log */
 	wireFile?: string
+	/**
+	 * Debug: sample GET /slots between each primary request and the session's
+	 * next turn event, recording every slot's id_task, token counts and
+	 * prompt_hash as JSON lines in `slotWatchFile`. Used to trace when a slot
+	 * loses the session's prompt_hash (reuse, clear, or never assigned).
+	 * Default: false.
+	 */
+	slotWatch?: boolean
+	/** Sample file for `slotWatch`. Default: /tmp/opencode/kv-slotwatch.log */
+	slotWatchFile?: string
 }
 
 export default Plugin.define({
@@ -73,6 +84,9 @@ export default Plugin.define({
 			}
 		}
 
+		const slotWatchOpts: SlotWatchOptions | undefined =
+			opts.slotWatch === true ? { baseUrl, file: opts.slotWatchFile ?? "/tmp/opencode/kv-slotwatch.log", log } : undefined
+
 		if (!enabled) {
 			log("disabled via options; compaction hook not registered")
 			return
@@ -95,6 +109,13 @@ export default Plugin.define({
 				if (!Array.isArray(body.messages) || body.messages.length === 0) return
 				wires.set(event.sessionID, { messages: body.messages, tools: body.tools })
 				if (wires.size > 32) wires.delete(wires.keys().next().value as string)
+				if (slotWatchOpts) {
+					// Detached: the sampler runs until this turn is superseded or the
+					// compaction hook fires; errors are logged, never thrown here.
+					void beginTurnWatch(slotWatchOpts, event.sessionID, { messages: body.messages, tools: body.tools }).catch((err) => {
+						log(`slotwatch: watch failed (${err instanceof Error ? err.message : String(err)})`)
+					})
+				}
 				if (opts.captureWire) {
 					const wireFile = opts.wireFile ?? "/tmp/opencode/kv-wire.log"
 					try {
@@ -114,6 +135,7 @@ export default Plugin.define({
 			log(
 				`hook fired: session=${event.sessionID} model=${event.model.providerID}/${event.model.id} messages=${event.messages.length} wire=${wires.has(event.sessionID) ? "yes" : "no"}`,
 			)
+			if (slotWatchOpts) noteCompactionHook(slotWatchOpts, event.sessionID)
 			try {
 				const status = await runKvCompaction(
 					{
