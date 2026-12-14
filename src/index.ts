@@ -1,3 +1,5 @@
+import { appendFileSync, mkdirSync } from "node:fs"
+import { dirname } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { runKvCompaction } from "./compact"
 
@@ -31,6 +33,21 @@ export interface KvCompactionOptions {
 	enabled?: boolean
 	/** Verbose logging to the OpenCode log. Default: true. */
 	verbose?: boolean
+	/**
+	 * Optional file that receives the same log lines (best effort, appended).
+	 * The OpenCode server keeps plugin stdout, so this is the only reliable way
+	 * to observe hook activity. Default: /tmp/opencode/kv-compaction.log
+	 */
+	logFile?: string
+	/**
+	 * Debug: mirror each outgoing primary model request body (system/messages/
+	 * tools, as sent on the wire) to `wireFile`. Alignment always uses the
+	 * in-memory body; this only helps when inspecting what the runtime sent.
+	 * Only requests from llama.cpp-backed providers are mirrored.
+	 */
+	captureWire?: boolean
+	/** Capture file for `captureWire`. Default: /tmp/opencode/kv-wire.log */
+	wireFile?: string
 }
 
 export default Plugin.define({
@@ -42,9 +59,18 @@ export default Plugin.define({
 		const maxContextRatio = opts.maxContextRatio ?? 0.85
 		const enabled = opts.enabled !== false
 		const verbose = opts.verbose !== false
+		const logFile = opts.logFile ?? "/tmp/opencode/kv-compaction.log"
 
 		const log = (msg: string) => {
-			if (verbose) console.log(`[kv-compaction] ${msg}`)
+			if (!verbose) return
+			const line = `${new Date().toISOString()} [kv-compaction] ${msg}`
+			console.log(line)
+			try {
+				mkdirSync(dirname(logFile), { recursive: true })
+				appendFileSync(logFile, line + "\n")
+			} catch {
+				// logging is best effort; never fail the session over it
+			}
 		}
 
 		if (!enabled) {
@@ -54,7 +80,40 @@ export default Plugin.define({
 
 		log(`ready, server=${baseUrl} keepTokens=${keepTokens}${opts.slotId != null ? ` slotId=${opts.slotId}` : ""}`)
 
+		// Exact alignment source: the last primary request body the runtime sent
+		// for each session. The slot's rendered prompt is exactly this body, so
+		// positions derived from it match the cached KV (tools included).
+		const wires = new Map<string, { messages: Array<{ role?: string; content?: unknown; tool_calls?: unknown }>; tools?: Array<Record<string, unknown>> }>()
+		await ctx.session.hook("http.request", async (event) => {
+			if (!event.model.providerID.startsWith("llamacpp")) return
+			if (event.kind !== "primary") return
+			try {
+				const body = JSON.parse(await event.request.clone().text()) as {
+					messages?: Array<{ role?: string; content?: unknown; tool_calls?: unknown }>
+					tools?: Array<Record<string, unknown>>
+				}
+				if (!Array.isArray(body.messages) || body.messages.length === 0) return
+				wires.set(event.sessionID, { messages: body.messages, tools: body.tools })
+				if (wires.size > 32) wires.delete(wires.keys().next().value as string)
+				if (opts.captureWire) {
+					const wireFile = opts.wireFile ?? "/tmp/opencode/kv-wire.log"
+					try {
+						mkdirSync(dirname(wireFile), { recursive: true })
+						appendFileSync(
+							wireFile,
+							JSON.stringify({ t: new Date().toISOString(), kind: event.kind, session: event.sessionID, provider: event.model.providerID, model: event.model.id, url: event.request.url, body: JSON.stringify(body).slice(0, 120_000) }) + "\n",
+						)
+					} catch {}
+				}
+			} catch {
+				// capture is best effort
+			}
+		})
+
 		await ctx.session.hook("compaction", async (event) => {
+			log(
+				`hook fired: session=${event.sessionID} model=${event.model.providerID}/${event.model.id} messages=${event.messages.length} wire=${wires.has(event.sessionID) ? "yes" : "no"}`,
+			)
 			try {
 				const status = await runKvCompaction(
 					{
@@ -62,6 +121,7 @@ export default Plugin.define({
 						keepTokens,
 						maxContextRatio,
 						slotId: opts.slotId,
+						wire: wires.get(event.sessionID),
 						log,
 						generate: async (prompt, model) => {
 							const out = await ctx.experimental.generate.text({ prompt, model })

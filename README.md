@@ -30,7 +30,8 @@ With this plugin:
    context.
 
 If anything is not supported (unpatched server, unsupported model, edit
-rejected), the plugin logs the reason and falls back to standard OpenCode
+rejected, or a summary that comes back empty or too short for its span),
+the plugin logs the reason and falls back to standard OpenCode
 compaction. It never fails a session.
 
 ## Requirements

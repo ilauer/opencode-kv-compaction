@@ -73,13 +73,16 @@ export async function getSlots(baseUrl: string): Promise<KvSlot[]> {
  * messages (OpenAI-style body: [{role, content}, ...], system included as a message).
  * This is the alignment primitive: the count equals the position in the slot's
  * prompt.tokens where this prefix ends, as long as the slot's cached prompt was
- * rendered through the same template.
+ * rendered through the same template with the same tools.
  */
-export async function countChatTokens(baseUrl: string, messages: Array<{ role: string; content: string }>): Promise<number> {
-	const out = await postJson<{ input_tokens: number }>(baseUrl, "/chat/completions/input_tokens", {
-		messages,
-		stream: false,
-	})
+export async function countChatTokens(
+	baseUrl: string,
+	messages: Array<{ role: string; content: string }>,
+	tools?: ReadonlyArray<Record<string, unknown>>,
+): Promise<number> {
+	const body: Record<string, unknown> = { messages, stream: false }
+	if (tools && tools.length > 0) body.tools = tools
+	const out = await postJson<{ input_tokens: number }>(baseUrl, "/chat/completions/input_tokens", body)
 	return out.input_tokens
 }
 
