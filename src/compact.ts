@@ -149,17 +149,23 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
  * an idle slot (or another request took it); editing any other slot would
  * corrupt it, so we give up instead of guessing.
  *
+ * When the matching slot is still `is_processing` (the HTTP stream outlives
+ * message persistence) we wait for it to finish — up to ~20 s, since a turn's
+ * stream may still be draining. When no slot carries the hash at all there is
+ * nothing to wait for: refuse immediately rather than edit another slot.
+ *
  * Fallback (servers without hashes): the slot's `n_prompt_tokens` is the
  * rendered prompt plus the tokens it generated, so it matches `wireTotal` from
  * above within the generation length — only accept slots at or above
  * `wireTotal - tol`. Right after a turn the slot may still be marked
- * `is_processing` (the HTTP stream outlives message persistence), so retry
- * briefly before giving up.
+ * `is_processing`, so retry briefly before giving up.
  */
 async function findSessionSlot(deps: CompactDeps, wireTotal: number, expectedHash?: string) {
 	const { baseUrl, log } = deps
 	const tol = 128
-	for (let attempt = 0; attempt < 15; attempt++) {
+	// hash path waits longer (stream drain); heuristic path gives up quickly
+	const maxAttempts = expectedHash ? 100 : 15
+	for (let attempt = 0; attempt < maxAttempts; attempt++) {
 		const slots = await getSlots(baseUrl)
 		if (deps.slotId != null) {
 			const s = slots.find((x) => x.id === deps.slotId)
@@ -169,23 +175,33 @@ async function findSessionSlot(deps: CompactDeps, wireTotal: number, expectedHas
 			list.map((s) => `${s.id}:${s.n_prompt_tokens}${s.is_processing ? "*" : ""}${s.prompt_hash ? `#${s.prompt_hash.slice(0, 8)}` : ""}`).join(",")
 
 		if (expectedHash) {
-			const byHash = slots.find((s) => !s.is_processing && s.prompt_hash === expectedHash)
-			if (byHash) {
+			const byHash = slots.find((s) => s.prompt_hash === expectedHash)
+			if (byHash && !byHash.is_processing) {
 				log(`slot match by prompt_hash: id=${byHash.id} n_prompt_tokens=${byHash.n_prompt_tokens} hash=${expectedHash.slice(0, 12)}`)
 				return byHash
 			}
-			if (slots.some((s) => s.prompt_hash)) {
-				// hashes reported but nothing matched: keep waiting briefly (the slot may
-				// still be finishing the turn), then refuse rather than edit another slot
-				if (attempt < 14) {
+			if (byHash) {
+				// the slot holds this session's prompt but its stream is still open:
+				// wait for it to go idle (bounded), logging progress sparingly
+				if (attempt < maxAttempts - 1) {
+					if (attempt === 25) log(`slot ${byHash.id} holds the prompt but is still processing; waiting for the stream to drain`)
 					await sleep(200)
 					continue
 				}
-				log(`no idle slot with prompt_hash=${expectedHash.slice(0, 12)} (slots=${describe(slots)})`)
+				log(`slot ${byHash.id} still processing after ~20s; giving up on KV edit`)
+				return null
+			}
+			if (slots.some((s) => s.prompt_hash)) {
+				// hashes reported, no slot carries ours: the KV was evicted or another
+				// request took the slot; refuse rather than edit another slot
+				log(`no slot with prompt_hash=${expectedHash.slice(0, 12)} (slots=${describe(slots)})`)
 				return null
 			}
 			// no slot reports hashes: fall through to the count heuristic below
 		}
+		// the heuristic path keeps its own short budget (~3 s) even when reached
+		// after the hash path, which waits far longer for a draining stream
+		if (attempt >= 15) return null
 
 		const cands = slots
 			.filter((s) => !s.is_processing && s.n_prompt_tokens >= wireTotal - tol && s.n_prompt_tokens <= wireTotal + tol + 4096)
