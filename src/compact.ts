@@ -222,10 +222,10 @@ async function findSessionSlot(deps: CompactDeps, wireTotal: number, expectedHas
 }
 
 /** Shared tail: pick the slot, gate on depth, summarize, edit. */
-async function finishCompaction(
+export async function finishCompaction(
 	deps: CompactDeps,
 	event: CompactEvent,
-	args: { p0: number; p1: number; wireTotal: number; droppedText: string; align: string; detail: string; promptHash?: string },
+	args: { p0: number; p1: number; wireTotal: number; rawTotal?: number; droppedText: string; align: string; detail: string; promptHash?: string },
 ): Promise<string> {
 	const { baseUrl, log } = deps
 	const { p0, p1 } = args
@@ -245,11 +245,18 @@ async function finishCompaction(
 	// only the model-visible view shrinks. Near the context limit, hand back to
 	// standard compaction so the wire (and the depth) is rewritten. Do this with
 	// headroom: the standard summarization request itself carries the transcript.
+	//
+	// Gate on the slot's own n_ctx, not the server-wide context: with -np > 1 the
+	// server splits the global context across slots and rejects any prompt longer
+	// than one slot's share (this is what produced the 48,684 > 41,472 overflow).
+	// /props may report the global size or be absent, so the per-slot value from
+	// /slots wins; the raw-wire count is included in the depth because the
+	// flattened render underestimates the real prompt by hundreds of tokens.
 	const maxContextRatio = deps.maxContextRatio ?? 0.85
-	const ctx = await getContextSize(baseUrl).catch(() => 0)
-	const depth = Math.max(slot.n_prompt_tokens, p1)
+	const ctx = slot.n_ctx && slot.n_ctx > 0 ? slot.n_ctx : await getContextSize(baseUrl).catch(() => 0)
+	const depth = Math.max(slot.n_prompt_tokens, p1, args.rawTotal ?? 0)
 	if (ctx > 0 && depth > ctx * maxContextRatio) {
-		return `skip: KV depth ${depth} near context ${ctx} (ratio ${maxContextRatio}); falling back to standard compaction to reclaim positions`
+		return `skip: KV depth ${depth} near per-slot context ${ctx} (ratio ${maxContextRatio}); falling back to standard compaction to reclaim positions`
 	}
 	log(`editing slot ${slot.id} (n_prompt_tokens=${slot.n_prompt_tokens})`)
 
@@ -313,9 +320,11 @@ async function runWireCompaction(deps: CompactDeps, event: CompactEvent, wire: W
 	// would hash a different token list). This renders exactly the tokens the
 	// slot holds for the captured request.
 	let promptHash: string | undefined
+	let rawTotal: number | undefined
 	try {
 		const full = await countChatTokensFull(baseUrl, wire.messages, tools)
 		promptHash = full.prompt_hash
+		rawTotal = full.tokens
 		if (promptHash && full.tokens !== total) {
 			log(`note: raw-wire render is ${full.tokens} tokens vs flattened ${total} (flattening is lossy)`)
 		}
@@ -360,6 +369,7 @@ async function runWireCompaction(deps: CompactDeps, event: CompactEvent, wire: W
 		p0,
 		p1,
 		wireTotal: total,
+		rawTotal,
 		droppedText,
 		align: "wire",
 		detail: `wire cut at ${cut}/${msgs.length}`,
